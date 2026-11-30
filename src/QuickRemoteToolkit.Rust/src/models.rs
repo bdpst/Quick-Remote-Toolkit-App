@@ -99,6 +99,7 @@ impl Settings {
         }
     }
 }
+#[derive(Clone)]
 pub struct Log {
     pub time: String,
     pub target: String,
@@ -108,10 +109,30 @@ pub struct Log {
 pub enum Event {
     Log(String, String, String),
     Error(String, String, String),
+    ProbeLog(u64, String, &'static str, String),
     Probe(u64, usize, String, String),
     ProbeStarted(u64, usize, String),
-    ProbeDone(u64),
-    Done(&'static str),
+    ProbeDone(u64, Result<(), String>),
+    MessageDone(String, Result<(), String>),
+    AdminDone {
+        computer: String,
+        action: &'static str,
+        member: String,
+        result: Result<String, String>,
+    },
+    CsvLoaded(u64, Result<Option<Vec<Client>>, String>),
+    SettingsSaved(Result<(), String>),
+    ExportDone(String, Result<(), String>),
+}
+
+pub enum DomainOutcome {
+    Joined(String),
+    Workgroup(String),
+    NotJoined,
+    Unknown,
+    Busy,
+    TimedOut,
+    Failed(String),
 }
 
 #[cfg(test)]
