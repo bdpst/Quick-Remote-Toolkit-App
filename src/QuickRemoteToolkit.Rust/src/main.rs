@@ -2,6 +2,7 @@
 mod columns;
 mod design;
 mod icon;
+mod jobs;
 mod models;
 mod native;
 mod selection;

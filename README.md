@@ -1,7 +1,7 @@
 # Quick Remote Toolkit
 
 Windows-приложение для быстрых действий удалённой поддержки. Единственная
-поддерживаемая реализация — Rust + egui/eframe; текущая версия **0.4.2**.
+поддерживаемая реализация — Rust + egui/eframe.
 
 ![Главное окно Rust в тёмной теме](docs/images/main-dark.png)
 
@@ -20,7 +20,7 @@ Windows-приложение для быстрых действий удалён
 
 ## Возможности
 
-- Загрузка списка клиентов, поиск по компьютеру, IP и сотруднику; Ctrl+F.
+- Загрузка списка клиентов, поиск по компьютеру, IP, сотруднику и домену. Быстрый переход к поиску — Ctrl+F.
 - Избранные ПК, фильтр избранного, сортировка, перестановка и ширина колонок,
   копирование полей, контекстные меню.
 - Проверка доступности одного или всех ПК параллельными ICMP-запросами.
@@ -62,7 +62,8 @@ Windows-1251. Используйте [обезличенный пример](sam
 
 ## Сеть и права Windows
 
-Пароли не запрашиваются и не хранятся. Все операции выполняются от текущего пользователя.
+Приложение использует полномочия текущей Windows-сессии без запроса, хранения
+или передачи паролей.
 
 | Действие | Требования |
 | --- | --- |
@@ -81,54 +82,13 @@ Windows-1251. Используйте [обезличенный пример](sam
 
 ## Сборка и проверки
 
-Нужны Windows x64, **Rust 1.99.1**, MSVC Build Tools с Windows SDK (`rc.exe`) и PowerShell 7.
-Для PE/ZIP-проверки нужен Python 3.10+. Из корня checkout:
-
-```powershell
-rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
-rustup default 1.99.1
-cargo fmt --check --manifest-path src/QuickRemoteToolkit.Rust/Cargo.toml
-cargo clippy --locked --manifest-path src/QuickRemoteToolkit.Rust/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path src/QuickRemoteToolkit.Rust/Cargo.toml
-cargo build --release --locked --manifest-path src/QuickRemoteToolkit.Rust/Cargo.toml
-./src/QuickRemoteToolkit.Rust/build.ps1 -OutputDirectory ./publish-rust
-python ./src/QuickRemoteToolkit.Rust/tests/verify-artifact.py ./publish-rust/QuickRemoteToolkitRust.exe ./publish-rust/QuickRemoteToolkit.Rust-win-x64.zip ./publish-rust/validation.json
-./src/QuickRemoteToolkit.Rust/tests/portable-smoke.ps1 -Archive ./publish-rust/QuickRemoteToolkit.Rust-win-x64.zip -OutputDirectory ./publish-rust/smoke
-```
-
-build.ps1 статически линкует CRT, встраивает иконки, Windows-версию и PerMonitorV2/asInvoker
-manifest, создаёт ZIP с фиксированными timestamps. При нестандартной установке SDK
-задайте `QRT_RC` полным путём к `rc.exe`. Build output не коммитится.
-
-QA интерфейса в отдельном Rust-host (не входит в поставку):
-
-```powershell
-./src/QuickRemoteToolkit.Rust/tests/ui-smoke.ps1 -OutputDirectory ./publish-rust/ui-qa
-```
-
-Host использует отдельный AppData, обезличенный CSV и настоящий framebuffer,
-проверяет обе темы/диалоги без административных действий. Это не заменяет физическую
-проверку всех DPI/мониторов. Реальные SMB/WinRM/WTS на тестовых ПК и отдельная чистая
-Windows-машина без средств разработки не проверялись при подготовке 0.4.0.
+Требования к среде, команды сборки и проверки Windows-поставки описаны в
+[регламенте разработки](docs/development.md#среда-сборки).
 
 ## Разработка и релизы
 
-Правила: [AGENTS.md](AGENTS.md), [конституция](.specify/memory/constitution.md),
-[дизайн](docs/design-guidelines.md). Для существенных функций установлен Spec Kit:
-`$speckit-specify` → `$speckit-plan` → `$speckit-tasks` → `$speckit-implement`.
-Завершение миграции: [006](specs/006-rust-release/spec.md); старые specs — история.
-
-Версия задаётся в Cargo.toml и соответствующей записи Cargo.lock. UI, Windows metadata
-и упаковка получают её автоматически. Обновите CHANGELOG и файл release notes,
-пройдите локальные проверки, PR/правила репозитория и успешный CI итогового main.
-Только затем поставьте тег на проверенный коммит:
-
-```powershell
-git tag -a v0.4.2 <verified-main-sha> -m "Release 0.4.2"
-git push origin v0.4.2
-```
-
-Workflow поддерживает теги `0.4.0` и `v*`, проверяет совпадение версии и публикует
-стабильный GitHub Release с ZIP, SHA256SUMS и BUILD-INFO.json. Дождитесь результата,
-скачайте и проверьте артефакты/коммит. Не перезаписывайте опубликованные теги/релизы.
-Изменения версии: [CHANGELOG](CHANGELOG.md).
+- [Карта исходников и технические контракты](src/QuickRemoteToolkit.Rust/README.md)
+- [Правила для разработчиков и агентов](AGENTS.md)
+- [Дизайн](docs/design-guidelines.md) и [проверка UI](docs/ui-parity-checklist.md)
+- [Порядок выпуска](docs/development.md#выпуск) и [история версий](CHANGELOG.md)
+- [Архив спецификаций и проверок](specs/README.md)

@@ -45,6 +45,10 @@ pub struct Toolkit {
     dialog_focus: bool,
     recipient: String,
     settings_writable: bool,
+    pending_save: Option<PendingSave>,
+    settings_written: bool,
+    loading_csv: bool,
+    export_worker: Option<std::thread::JoinHandle<()>>,
     member: String,
     add: bool,
     client_sort: Option<(usize, bool)>,
@@ -56,6 +60,11 @@ pub struct Toolkit {
     client_columns: Columns<8>,
     log_columns: Columns<4>,
 }
+struct PendingSave {
+    apply_after_save: Option<Settings>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
 struct LogResize {
     start_height: f32,
     start_y: f32,
@@ -334,6 +343,10 @@ impl Toolkit {
             dialog_focus: false,
             recipient: String::new(),
             settings_writable,
+            pending_save: None,
+            settings_written: false,
+            loading_csv: false,
+            export_worker: None,
             member: String::new(),
             add: true,
             client_sort: None,
@@ -348,24 +361,19 @@ impl Toolkit {
         if let Some(e) = error {
             app.log("Локально", "Настройки", &e);
         }
-        app.reload();
+        let csv = services::read_selected_csv(&app.settings.clients_csv_path);
+        app.finish_csv(csv);
         app
     }
     fn poll_events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 Event::Log(t, a, r) => self.log(&t, &a, &r),
-                Event::Error(t, a, r) => {
-                    self.log(&t, &a, &r.replace(['\r', '\n'], " "));
-                    crate::native::notice(
-                        if a == "Сообщение" {
-                            "Не удалось отправить сообщение"
-                        } else {
-                            &a
-                        },
-                        &r,
-                        true,
-                    );
+                Event::Error(t, a, r) => self.operation_error(&t, &a, &a, &r),
+                Event::ProbeLog(generation, target, action, response) => {
+                    if generation == self.generation {
+                        self.log(&target, action, &response);
+                    }
                 }
                 Event::ProbeStarted(generation, i, time) => {
                     if generation != self.generation {
@@ -386,16 +394,72 @@ impl Toolkit {
                         c.domain = d;
                     }
                 }
-                Event::ProbeDone(generation) => {
+                Event::ProbeDone(generation, result) => {
                     if generation == self.generation {
                         self.probing = false;
+                        if let Err(error) = result {
+                            self.operation_error("", "Ping", "Ошибка проверки", &error);
+                        }
                     }
                 }
-                Event::Done("message") => self.messaging = false,
-                Event::Done("admin") => self.administering = false,
-                Event::Done(_) => {}
+                Event::MessageDone(computer, result) => {
+                    self.messaging = false;
+                    if let Err(error) = result {
+                        self.operation_error(
+                            &computer,
+                            "Сообщение",
+                            "Не удалось отправить сообщение",
+                            &error,
+                        );
+                    }
+                }
+                Event::AdminDone {
+                    computer,
+                    action,
+                    member,
+                    result,
+                } => {
+                    self.administering = false;
+                    match result {
+                        Ok(response) => {
+                            self.log(&computer, action, &format!("{member}: {response}"))
+                        }
+                        Err(error) => self.operation_error(
+                            &computer,
+                            action,
+                            action,
+                            &format!("{member}: {error}"),
+                        ),
+                    }
+                }
+                Event::CsvLoaded(generation, result) => {
+                    if generation == self.generation {
+                        self.finish_csv(result);
+                    }
+                }
+                Event::SettingsSaved(result) => {
+                    if let Some(error) = self.finish_save(result) {
+                        self.save_error(&error);
+                    }
+                }
+                Event::ExportDone(name, result) => {
+                    self.export_worker = None;
+                    match result {
+                        Ok(()) => self.log("", "Export logs", &name),
+                        Err(error) => self.operation_error(
+                            "",
+                            "Export logs",
+                            "Ошибка экспорта журнала",
+                            &error,
+                        ),
+                    }
+                }
             }
         }
+    }
+    fn operation_error(&mut self, target: &str, action: &str, title: &str, error: &str) {
+        self.log(target, action, &error.replace(['\r', '\n'], " "));
+        crate::native::notice(title, error, true);
     }
     fn log(&mut self, target: &str, action: &str, result: &str) {
         self.log_selection.prepend();
@@ -409,19 +473,42 @@ impl Toolkit {
             },
         );
     }
-    fn save(&mut self) -> bool {
-        let result = if self.settings_writable {
-            services::save_settings(&self.settings)
-        } else {
-            Err("Исходные настройки повреждены: сохранение запрещено. Исправьте settings.json и перезапустите приложение.".into())
-        };
-        if let Err(e) = result {
-            self.log("", "Сохранение настроек", &e);
-            crate::native::notice("Ошибка сохранения настроек", &e, true);
-            false
-        } else {
-            true
+    fn save(&mut self, before: Option<Settings>) {
+        let snapshot = self.settings.clone();
+        let apply_after_save = before.map(|before| std::mem::replace(&mut self.settings, before));
+        let writable = self.settings_writable;
+        let worker = crate::jobs::start(
+            &self.tx,
+            move || {
+                if writable {
+                    services::save_settings(&snapshot)
+                } else {
+                    Err("Исходные настройки повреждены: сохранение запрещено. Исправьте settings.json и перезапустите приложение.".into())
+                }
+            },
+            Event::SettingsSaved,
+        );
+        self.pending_save = Some(PendingSave {
+            apply_after_save,
+            worker,
+        });
+    }
+    fn finish_save(&mut self, result: Result<(), String>) -> Option<String> {
+        let pending = self.pending_save.take()?;
+        match result {
+            Err(error) => Some(error),
+            Ok(()) => {
+                if let Some(settings) = pending.apply_after_save {
+                    self.settings = settings;
+                }
+                self.settings_written = true;
+                None
+            }
         }
+    }
+    fn save_error(&mut self, error: &str) {
+        self.log("", "Сохранение настроек", error);
+        crate::native::notice("Ошибка сохранения настроек", error, true);
     }
     fn pick_csv(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
@@ -431,36 +518,40 @@ impl Toolkit {
             .pick_file()
         {
             self.settings.clients_csv_path = path.display().to_string();
-            self.save();
+            self.save(None);
             self.reload();
         }
     }
     fn reload(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.probing = false;
+        self.loading_csv = true;
         self.clients.clear();
         self.csv_loaded_at.clear();
         self.selected = None;
-        if self.settings.clients_csv_path.trim().is_empty()
-            || !std::path::Path::new(&self.settings.clients_csv_path).is_file()
-        {
-            self.log("", "Load CSV", "CSV не выбран или файл не найден.");
-            return;
-        }
-        match services::load_csv(&self.settings.clients_csv_path) {
-            Ok(c) => {
-                self.clients = c;
+        let path = self.settings.clients_csv_path.clone();
+        let generation = self.generation;
+        crate::jobs::start(
+            &self.tx,
+            move || services::read_selected_csv(&path),
+            move |result| Event::CsvLoaded(generation, result),
+        );
+    }
+    fn finish_csv(&mut self, result: Result<Option<Vec<Client>>, String>) {
+        self.loading_csv = false;
+        match result {
+            Ok(Some(clients)) => {
+                self.clients = clients;
                 self.csv_loaded_at = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
-                self.selected = None;
                 self.log(
                     "",
                     "Load CSV",
                     &format!("Загружено клиентов: {}", self.clients.len()),
                 );
             }
-            Err(e) => {
-                self.log("", "Load CSV", &e);
-                crate::native::notice("Ошибка чтения CSV", &e, true);
+            Ok(None) => self.log("", "Load CSV", "CSV не выбран или файл не найден."),
+            Err(error) => {
+                self.log("", "Load CSV", &error);
+                crate::native::notice("Ошибка чтения CSV", &error, true);
             }
         }
     }
@@ -468,57 +559,60 @@ impl Toolkit {
         self.selected.and_then(|i| self.clients.get(i)).cloned()
     }
     fn run_action(&mut self, index: usize) {
-        if self.current().is_none() {
+        let Some(client) = self.current() else {
             crate::native::notice(
                 concat!("Quick Remote Toolkit ", env!("CARGO_PKG_VERSION")),
                 "Выберите клиента.",
                 false,
             );
             return;
-        }
+        };
+        let Some(action) = services::ACTIONS.get(index) else {
+            return;
+        };
         if index == 1 {
-            self.start_probe_selected();
+            if let Some(row) = self.selected {
+                self.start_probe_for(vec![(row, client)]);
+            }
             return;
         }
-        if let Some(c) = self.current() {
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let event = match services::action(&c, index) {
-                    Ok(r) => Event::Log(c.computer, services::ACTIONS[index].into(), r),
-                    Err(e) => Event::Error(c.computer, services::ACTIONS[index].into(), e),
-                };
-                let _ = tx.send(event);
-            });
-        }
+        let computer = client.computer.clone();
+        crate::jobs::start(
+            &self.tx,
+            move || services::action(&client, index),
+            move |result| match result {
+                Ok(response) => Event::Log(computer.clone(), (*action).into(), response),
+                Err(error) => Event::Error(computer.clone(), (*action).into(), error),
+            },
+        );
     }
     fn start_probe(&mut self) {
-        if self.probing {
+        if !self.probing && !self.loading_csv {
+            self.start_probe_for(self.clients.iter().cloned().enumerate().collect());
+        }
+    }
+    fn start_probe_for(&mut self, clients: Vec<(usize, Client)>) {
+        if self.probing || self.loading_csv {
             return;
         }
         self.probing = true;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        let clients = self.clients.iter().cloned().enumerate().collect();
         let settings = self.settings.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || services::probe(clients, settings, tx, generation));
-    }
-    fn start_probe_selected(&mut self) {
-        if self.probing {
-            return;
-        }
-        if let Some(index) = self.selected
-            && let Some(c) = self.clients.get(index).cloned()
-        {
-            self.probing = true;
-            self.generation = self.generation.wrapping_add(1);
-            let generation = self.generation;
-            let settings = self.settings.clone();
-            let tx = self.tx.clone();
-            std::thread::spawn(move || services::probe(vec![(index, c)], settings, tx, generation));
-        }
+        crate::jobs::start(
+            &self.tx,
+            move || {
+                services::probe(clients, settings, tx, generation);
+                Ok(())
+            },
+            move |result| Event::ProbeDone(generation, result),
+        );
     }
     fn export(&mut self) {
+        if self.export_worker.is_some() {
+            return;
+        }
         if let Some(p) = rfd::FileDialog::new()
             .add_filter("Text files (*.txt)", &["txt"])
             .add_filter("CSV files (*.csv)", &["csv"])
@@ -530,14 +624,15 @@ impl Toolkit {
             .save_file()
         {
             let csv = p.extension().is_some_and(|s| s.eq_ignore_ascii_case("csv"));
-            let text = services::export_logs(&self.logs, csv);
-            match std::fs::write(&p, text) {
-                Ok(_) => self.log("", "Export logs", &p.display().to_string()),
-                Err(e) => {
-                    self.log("", "Export logs", &e.to_string());
-                    crate::native::notice("Ошибка экспорта журнала", &e.to_string(), true);
-                }
-            }
+            let logs = self.logs.clone();
+            let name = p.display().to_string();
+            self.export_worker = crate::jobs::start(
+                &self.tx,
+                move || {
+                    std::fs::write(p, services::export_logs(&logs, csv)).map_err(|e| e.to_string())
+                },
+                move |result| Event::ExportDone(name.clone(), result),
+            );
         }
     }
     fn open_message(&mut self) {
@@ -671,12 +766,12 @@ impl Toolkit {
                 let seconds = self.seconds_text.parse().unwrap_or(300);
                 let tx = self.tx.clone();
                 self.log(&pc, "Сообщение", "Отправка…");
-                std::thread::spawn(move || {
-                    if let Err(e) = crate::native::send_message(&pc, &text, seconds, &tx) {
-                        let _ = tx.send(Event::Error(pc, "Сообщение".into(), e));
-                    }
-                    let _ = tx.send(Event::Done("message"));
-                });
+                let computer = pc.clone();
+                crate::jobs::start(
+                    &self.tx,
+                    move || crate::native::send_message(&pc, &text, seconds, &tx),
+                    move |result| Event::MessageDone(computer.clone(), result),
+                );
             }
         }
         if self.admin_open {
@@ -751,14 +846,18 @@ impl Toolkit {
                     "Удаление администратора"
                 };
                 self.log(&pc, action, &format!("{member}: выполнение…"));
-                std::thread::spawn(move || {
-                    let event = match services::administrators(&pc, &member, add) {
-                        Ok(r) => Event::Log(pc, action.into(), format!("{member}: {r}")),
-                        Err(e) => Event::Error(pc, action.into(), format!("{member}: {e}")),
-                    };
-                    let _ = tx.send(event);
-                    let _ = tx.send(Event::Done("admin"));
-                });
+                let computer = pc.clone();
+                let account = member.clone();
+                crate::jobs::start(
+                    &tx,
+                    move || services::administrators(&pc, &member, add),
+                    move |result| Event::AdminDone {
+                        computer: computer.clone(),
+                        action,
+                        member: account.clone(),
+                        result,
+                    },
+                );
             }
         }
     }
@@ -916,7 +1015,7 @@ impl Toolkit {
                     ui.add_space((star_width - width) / 2. + 12.);
                     if ui
                         .add_enabled(
-                            !self.probing,
+                            !self.probing && !self.loading_csv && self.pending_save.is_none(),
                             egui::Button::new(csv_caption).min_size(egui::vec2(csv_width, 46.)),
                         )
                         .clicked()
@@ -928,7 +1027,7 @@ impl Toolkit {
                         ui,
                         p,
                         "Обновить",
-                        !self.probing,
+                        !self.probing && !self.loading_csv,
                         egui::vec2(refresh_width, 46.),
                     )
                     .clicked()
@@ -937,17 +1036,20 @@ impl Toolkit {
                     }
                     ui.add_space(8.);
                     if ui
-                        .add_sized(
-                            [42.0, 46.0],
-                            egui::Button::new(design::icon(
-                                if self.settings.is_dark_theme {
-                                    '\u{e706}'
-                                } else {
-                                    '\u{e708}'
-                                },
-                                16.0,
-                            )),
-                        )
+                        .add_enabled_ui(self.pending_save.is_none(), |ui| {
+                            ui.add_sized(
+                                [42.0, 46.0],
+                                egui::Button::new(design::icon(
+                                    if self.settings.is_dark_theme {
+                                        '\u{e706}'
+                                    } else {
+                                        '\u{e708}'
+                                    },
+                                    16.0,
+                                )),
+                            )
+                        })
+                        .inner
                         .on_hover_text(if self.settings.is_dark_theme {
                             "Включить светлую тему"
                         } else {
@@ -956,7 +1058,7 @@ impl Toolkit {
                         .clicked()
                     {
                         self.settings.is_dark_theme = !self.settings.is_dark_theme;
-                        self.save();
+                        self.save(None);
                     }
                 });
             });
@@ -1387,7 +1489,7 @@ impl Toolkit {
                 ui.add_space(((ui.available_width() - 28.) / 2.).max(0.));
                 let favorite = self.settings.favorite(c);
                 let response = ui.add_enabled(
-                    !c.key().is_empty(),
+                    !c.key().is_empty() && self.pending_save.is_none(),
                     egui::Button::new(
                         design::icon(if favorite { '\u{e735}' } else { '\u{e734}' }, 16.)
                             .color(if favorite { p.favorite } else { p.secondary }),
@@ -1398,7 +1500,7 @@ impl Toolkit {
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
-                        !c.key().is_empty(),
+                        !c.key().is_empty() && self.pending_save.is_none(),
                         format!("Избранное: {}", c.computer),
                     )
                 });
@@ -1413,9 +1515,7 @@ impl Toolkit {
                     cell_action = true;
                     let before = self.settings.clone();
                     self.settings.toggle(c);
-                    if !self.save() {
-                        self.settings = before;
-                    }
+                    self.save(Some(before));
                 }
             }
             1 => {
@@ -1508,12 +1608,20 @@ impl Toolkit {
                     ] {
                         w.corner_radius = 0.into();
                     }
-                    ui.checkbox(&mut self.settings.show_favorites_only, "Только избранные")
-                        .changed()
+                    ui.add_enabled(
+                        self.pending_save.is_none(),
+                        egui::Checkbox::new(
+                            &mut self.settings.show_favorites_only,
+                            "Только избранные",
+                        ),
+                    )
+                    .changed()
                 })
                 .inner;
-            if favorites_changed && !self.save() {
-                self.settings.show_favorites_only = !self.settings.show_favorites_only;
+            if favorites_changed {
+                let mut before = self.settings.clone();
+                before.show_favorites_only = !before.show_favorites_only;
+                self.save(Some(before));
             }
             let mut indices: Vec<_> = self
                 .clients
@@ -2102,8 +2210,26 @@ impl eframe::App for Toolkit {
         });
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.settings_writable {
-            self.save();
+        if let Some(worker) = self.export_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(pending) = &mut self.pending_save {
+            if let Some(worker) = pending.worker.take() {
+                let _ = worker.join();
+            }
+            while let Ok(event) = self.rx.try_recv() {
+                if let Event::SettingsSaved(result) = event {
+                    if let Some(error) = self.finish_save(result) {
+                        self.save_error(&error);
+                    }
+                    break;
+                }
+            }
+        } else if self.settings_writable
+            && !self.settings_written
+            && let Err(error) = services::save_settings(&self.settings)
+        {
+            self.save_error(&error);
         }
     }
 }
@@ -2410,6 +2536,10 @@ mod ui_tests {
             dialog_focus: false,
             recipient: String::new(),
             settings_writable: false,
+            pending_save: None,
+            settings_written: false,
+            loading_csv: false,
+            export_worker: None,
             member: String::new(),
             add: true,
             client_sort: Some((1, true)),
@@ -2423,6 +2553,68 @@ mod ui_tests {
         }
     }
     #[test]
+    fn ignores_obsolete_file_and_probe_results_and_clears_current_busy_flags() {
+        let mut app = fixture();
+        app.generation = 3;
+        app.loading_csv = true;
+        app.probing = true;
+        app.messaging = true;
+        app.administering = true;
+        app.export_worker = Some(std::thread::spawn(|| {}));
+        app.tx.send(Event::CsvLoaded(2, Ok(Some(vec![])))).unwrap();
+        app.tx
+            .send(Event::ProbeLog(2, "OLD".into(), "Ping", "old reply".into()))
+            .unwrap();
+        app.tx.send(Event::ProbeDone(2, Ok(()))).unwrap();
+        app.poll_events();
+        assert_eq!(app.clients.len(), 1000);
+        assert!(app.logs.is_empty());
+        assert!(app.loading_csv && app.probing);
+        app.tx.send(Event::CsvLoaded(3, Ok(Some(vec![])))).unwrap();
+        app.tx.send(Event::ProbeDone(3, Ok(()))).unwrap();
+        app.tx
+            .send(Event::MessageDone("TEST".into(), Ok(())))
+            .unwrap();
+        app.tx
+            .send(Event::AdminDone {
+                computer: "TEST".into(),
+                action: "Добавление администратора",
+                member: "TEST".into(),
+                result: Ok("готово".into()),
+            })
+            .unwrap();
+        app.tx
+            .send(Event::ExportDone("test.csv".into(), Ok(())))
+            .unwrap();
+        app.poll_events();
+        assert!(app.clients.is_empty());
+        assert!(!app.loading_csv && !app.probing);
+        assert!(!app.messaging && !app.administering);
+        assert!(app.export_worker.is_none());
+    }
+
+    #[test]
+    fn favorite_filter_only_takes_effect_after_successful_save() {
+        let mut app = fixture();
+        let mut proposed = app.settings.clone();
+        proposed.show_favorites_only = true;
+        app.pending_save = Some(PendingSave {
+            apply_after_save: Some(proposed.clone()),
+            worker: None,
+        });
+        assert_eq!(app.finish_save(Err("disk".into())).as_deref(), Some("disk"));
+        assert!(!app.settings.show_favorites_only);
+
+        app.pending_save = Some(PendingSave {
+            apply_after_save: Some(proposed),
+            worker: None,
+        });
+        assert!(app.finish_save(Ok(())).is_none());
+        assert!(app.settings.show_favorites_only);
+        assert!(app.pending_save.is_none());
+    }
+
+    #[test]
     fn thousand_row_frames_sort_navigation_and_hidden_selection_in_both_themes() {
         let ctx = context();
         let mut app = fixture();
@@ -2431,14 +2623,14 @@ mod ui_tests {
         app.tx
             .send(Event::Probe(6, 0, "OLD".into(), "OLD".into()))
             .unwrap();
-        app.tx.send(Event::ProbeDone(6)).unwrap();
+        app.tx.send(Event::ProbeDone(6, Ok(()))).unwrap();
         app.poll_events();
         assert!(app.clients[0].status.is_empty());
         assert!(app.probing);
         app.tx
             .send(Event::Probe(7, 0, "Доступен".into(), "TEST".into()))
             .unwrap();
-        app.tx.send(Event::ProbeDone(7)).unwrap();
+        app.tx.send(Event::ProbeDone(7, Ok(()))).unwrap();
         app.poll_events();
         assert_eq!(app.clients[0].status, "Доступен");
         assert!(!app.probing);

@@ -199,32 +199,71 @@ pub fn shell_open(file: &str, args: &str) -> Result<String, String> {
         Ok("Процесс запущен; результат удалённой операции не проверен".into())
     }
 }
-pub fn domain(pc: &str, limit: usize) -> String {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    if ACTIVE.fetch_add(1, Ordering::SeqCst) >= limit {
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-        return "Домен: предыдущие запросы ещё выполняются".into();
+struct DomainQueries(std::sync::atomic::AtomicUsize);
+
+impl DomainQueries {
+    fn query(
+        &'static self,
+        limit: usize,
+        timeout: Duration,
+        lookup: impl FnOnce() -> crate::models::DomainOutcome + Send + 'static,
+    ) -> crate::models::DomainOutcome {
+        use crate::models::DomainOutcome;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Slot(&'static AtomicUsize);
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        if self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < limit).then_some(active + 1)
+            })
+            .is_err()
+        {
+            return DomainOutcome::Busy;
+        }
+        let slot = Slot(&self.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let outcome = lookup();
+            drop(slot);
+            let _ = tx.send(outcome);
+        });
+        if let Err(error) = worker {
+            return DomainOutcome::Failed(error.to_string());
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => DomainOutcome::TimedOut,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                DomainOutcome::Failed("Поток проверки домена завершился.".into())
+            }
+        }
     }
-    let (tx, rx) = std::sync::mpsc::channel();
+}
+
+pub fn domain(pc: &str, limit: usize) -> crate::models::DomainOutcome {
+    use crate::models::DomainOutcome;
+    static QUERIES: DomainQueries = DomainQueries(std::sync::atomic::AtomicUsize::new(0));
     let pc = pc.to_owned();
-    std::thread::spawn(move || {
+    QUERIES.query(limit, Duration::from_secs(5), move || {
         let name = wide(&pc);
         let mut p = std::ptr::null_mut();
         let mut status = 0;
         let result = unsafe { NetGetJoinInformation(name.as_ptr(), &mut p, &mut status) };
         let text = if result != 0 {
-            format!(
-                "Ошибка домена: {}",
-                std::io::Error::from_raw_os_error(result as i32)
-            )
+            DomainOutcome::Failed(std::io::Error::from_raw_os_error(result as i32).to_string())
         } else {
             let s = unsafe { read_wide(p) };
             match status {
-                3 => s,
-                2 => format!("Рабочая группа: {s}"),
-                1 => "Не присоединён".into(),
-                _ => "Неизвестно".into(),
+                3 => DomainOutcome::Joined(s),
+                2 => DomainOutcome::Workgroup(s),
+                1 => DomainOutcome::NotJoined,
+                _ => DomainOutcome::Unknown,
             }
         };
         if !p.is_null() {
@@ -232,11 +271,8 @@ pub fn domain(pc: &str, limit: usize) -> String {
                 NetApiBufferFree(p.cast());
             }
         }
-        ACTIVE.fetch_sub(1, Ordering::SeqCst);
-        let _ = tx.send(text);
-    });
-    rx.recv_timeout(Duration::from_secs(5))
-        .unwrap_or_else(|_| "Домен: нет ответа (5 сек.)".into())
+        text
+    })
 }
 pub fn send_message(pc: &str, text: &str, seconds: u32, tx: &Sender<Event>) -> Result<(), String> {
     if !crate::services::valid_target(pc)
@@ -398,6 +434,37 @@ pub fn ping(target: &str, timeout: u32) -> crate::models::PingReply {
 
 #[cfg(test)]
 mod tests {
+    use super::{DomainQueries, Duration};
+    use crate::models::DomainOutcome;
+
+    #[test]
+    fn timed_out_domain_call_holds_its_slot_until_it_returns() {
+        static QUERIES: DomainQueries = DomainQueries(std::sync::atomic::AtomicUsize::new(0));
+        let (release, wait) = std::sync::mpsc::channel();
+        assert!(matches!(
+            QUERIES.query(1, Duration::ZERO, move || {
+                wait.recv().unwrap();
+                DomainOutcome::Unknown
+            }),
+            DomainOutcome::TimedOut
+        ));
+        assert!(matches!(
+            QUERIES.query(1, Duration::ZERO, || panic!("slot is still occupied")),
+            DomainOutcome::Busy
+        ));
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            match QUERIES.query(1, Duration::from_secs(1), || DomainOutcome::NotJoined) {
+                DomainOutcome::NotJoined => break,
+                DomainOutcome::Busy if start.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => panic!("slot was not released"),
+            }
+        }
+    }
+
     #[test]
     fn loopback_echo() {
         let reply = super::ping("127.0.0.1", 1000);

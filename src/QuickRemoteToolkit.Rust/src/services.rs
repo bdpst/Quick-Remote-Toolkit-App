@@ -1,4 +1,4 @@
-use crate::models::{Client, Event, PingReply, Settings};
+use crate::models::{Client, DomainOutcome, Event, PingReply, Settings};
 use base64::Engine;
 use std::os::windows::process::CommandExt;
 use std::{
@@ -63,6 +63,8 @@ fn save_settings_at(s: &Settings, p: &std::path::Path) -> Result<(), String> {
         if backup.exists() {
             load_settings_at(&backup)
                 .map_err(|e| format!("Резервная копия настроек повреждена: {e}"))?;
+            load_settings_at(p)
+                .map_err(|e| format!("Исходные настройки изменены или повреждены: {e}"))?;
         } else if p.exists() {
             let original = fs::read(p).map_err(|e| e.to_string())?;
             let bytes = original
@@ -133,6 +135,12 @@ pub fn load_csv(path: &str) -> Result<Vec<Client>, String> {
         .map(|b| parse_csv(&b))
         .map_err(|e| e.to_string())
 }
+pub fn read_selected_csv(path: &str) -> Result<Option<Vec<Client>>, String> {
+    if path.trim().is_empty() || !std::path::Path::new(path).is_file() {
+        return Ok(None);
+    }
+    load_csv(path).map(Some)
+}
 pub fn valid_target(s: &str) -> bool {
     !s.is_empty()
         && s.encode_utf16().count() <= 255
@@ -155,75 +163,130 @@ fn launch(program: &str, args: &[String]) -> Result<String, String> {
 fn ps_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
+struct ProcessOutputFile(PathBuf);
+
+impl ProcessOutputFile {
+    fn create(path: PathBuf) -> std::io::Result<(Self, fs::File)> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((Self(path), file))
+    }
+
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        fs::read(&self.0)
+    }
+}
+
+impl Drop for ProcessOutputFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct ProcessOutput {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn wait_for_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+fn capture_process(mut command: Command, timeout: Duration) -> Result<ProcessOutput, String> {
+    // Redirect to files so a full pipe cannot stop a child before we reap it.
+    static NEXT_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_OUTPUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "qrt-{}-{}-{id}.out",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+    ));
+    let (out, stdout) = ProcessOutputFile::create(path.clone()).map_err(|e| e.to_string())?;
+    let (err, stderr) =
+        ProcessOutputFile::create(path.with_extension("err")).map_err(|e| e.to_string())?;
+    command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    let child = command.spawn();
+    drop(command);
+    let mut child = child.map_err(|e| e.to_string())?;
+    let status = wait_for_child(&mut child, timeout);
+    match status {
+        Ok(Some(status)) => Ok(ProcessOutput {
+            status: Some(status),
+            stdout: out
+                .read()
+                .map_err(|e| format!("Не удалось прочитать вывод: {e}"))?,
+            stderr: err
+                .read()
+                .map_err(|e| format!("Не удалось прочитать диагностику: {e}"))?,
+        }),
+        status => {
+            let cleanup = child.kill().and_then(|()| {
+                wait_for_child(&mut child, Duration::from_secs(1)).and_then(|result| {
+                    result.ok_or_else(|| {
+                        std::io::Error::other("процесс не завершился после остановки")
+                    })
+                })
+            });
+            if let Err(error) = status {
+                return Err(format!(
+                    "Не удалось дождаться процесса: {error}. Результат неизвестен: проверьте состояние на ПК перед повтором."
+                ));
+            }
+            if let Err(error) = cleanup {
+                return Err(format!(
+                    "Тайм-аут. Не удалось остановить процесс: {error}. Результат неизвестен: проверьте состояние на ПК перед повтором."
+                ));
+            }
+            Ok(ProcessOutput {
+                status: None,
+                stdout: out.read().unwrap_or_default(),
+                stderr: err.read().unwrap_or_default(),
+            })
+        }
+    }
+}
+
 pub fn powershell(script: &str, timeout: u64) -> Result<String, String> {
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    // Files avoid pipe-buffer deadlocks while waiting for a child. They contain output only, never the command/message.
-    let id = format!(
-        "qrt-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    let mut command = hidden(
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
     );
-    let out = std::env::temp_dir().join(format!("{id}.out"));
-    let err = out.with_extension("err");
-    let (mut owned_out, mut owned_err) = (false, false);
-    let result = (|| {
-        let stdout = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out)
-            .map_err(|e| e.to_string())?;
-        owned_out = true;
-        let stderr = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&err)
-            .map_err(|e| e.to_string())?;
-        owned_err = true;
-        let mut child = hidden(
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
-                .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-        )
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            &base64::engine::general_purpose::STANDARD.encode(bytes),
-        ])
-        .stdout(stdout)
-        .stderr(stderr)
-        .stdin(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if start.elapsed() > Duration::from_secs(timeout) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(
-                    "Тайм-аут. Результат неизвестен: проверьте состояние на ПК перед повтором."
-                        .into(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let output = fs::read_to_string(&out).unwrap_or_default();
-        let error = fs::read_to_string(&err).unwrap_or_default();
-        if status.success() {
-            Ok(output.trim().into())
-        } else {
-            Err(format!("Код {status}: {} {}", error.trim(), output.trim()))
-        }
-    })();
-    if owned_out {
-        let _ = fs::remove_file(out);
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &base64::engine::general_purpose::STANDARD.encode(bytes),
+    ]);
+    let output = capture_process(command, Duration::from_secs(timeout))?;
+    let Some(status) = output.status else {
+        return Err(
+            "Тайм-аут. Результат неизвестен: проверьте состояние на ПК перед повтором.".into(),
+        );
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if status.success() {
+        Ok(text.trim().into())
+    } else {
+        let error = String::from_utf8_lossy(&output.stderr);
+        Err(format!("Код {status}: {} {}", error.trim(), text.trim()))
     }
-    if owned_err {
-        let _ = fs::remove_file(err);
-    }
-    result
 }
 pub fn valid_member(member: &str) -> bool {
     let member = member.trim();
@@ -276,38 +339,16 @@ impl ActionAdapter for SystemActions {
         crate::native::shell_open(file, args)
     }
     fn smb(&self, pc: &str, user: &str) -> Result<String, String> {
-        let mut child = hidden("net.exe")
-            .args(["use", &format!("\\\\{pc}\\IPC$"), &format!("/user:{user}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let start = Instant::now();
-        let smb = loop {
-            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-                break format!("SMB: {s}");
-            }
-            if start.elapsed() > Duration::from_secs(5) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break "SMB: тайм-аут".into();
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        use std::io::Read;
-        let mut output = Vec::new();
-        let mut error = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            let _ = pipe.read_to_end(&mut output);
-        }
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_end(&mut error);
-        }
+        let mut command = hidden("net.exe");
+        command.args(["use", &format!("\\\\{pc}\\IPC$"), &format!("/user:{user}")]);
+        let output = capture_process(command, Duration::from_secs(5))?;
+        let smb = output
+            .status
+            .map_or_else(|| "SMB: тайм-аут".into(), |status| format!("SMB: {status}"));
         Ok(format!(
             "{smb}; {} {}",
-            crate::native::decode_oem(&output).trim(),
-            crate::native::decode_oem(&error).trim()
+            crate::native::decode_oem(&output.stdout).trim(),
+            crate::native::decode_oem(&output.stderr).trim()
         ))
     }
 }
@@ -369,14 +410,14 @@ fn action_with(c: &Client, action: usize, adapter: &impl ActionAdapter) -> Resul
 }
 trait ProbeAdapter: Sync {
     fn ping(&self, target: &str, timeout: u32) -> PingReply;
-    fn domain(&self, computer: &str, limit: usize) -> String;
+    fn domain(&self, computer: &str, limit: usize) -> DomainOutcome;
 }
 struct NativeProbe;
 impl ProbeAdapter for NativeProbe {
     fn ping(&self, target: &str, timeout: u32) -> PingReply {
         crate::native::ping(target, timeout)
     }
-    fn domain(&self, pc: &str, limit: usize) -> String {
+    fn domain(&self, pc: &str, limit: usize) -> DomainOutcome {
         crate::native::domain(pc, limit)
     }
 }
@@ -413,11 +454,16 @@ fn probe_with(
                     let Some((client_index, c)) = clients.get(i) else {
                         break;
                     };
-                    let _ = tx.send(Event::ProbeStarted(
-                        generation,
-                        *client_index,
-                        chrono::Local::now().format("%d.%m.%Y %H:%M:%S").to_string(),
-                    ));
+                    if tx
+                        .send(Event::ProbeStarted(
+                            generation,
+                            *client_index,
+                            chrono::Local::now().format("%d.%m.%Y %H:%M:%S").to_string(),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
                     let reply = if !valid_target(c.target()) {
                         PingReply::failure("Некорректная цель")
                     } else if settings.ping_timeout_ms < 0 {
@@ -429,55 +475,71 @@ fn probe_with(
                         .round_trip_ms
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or(reply.diagnostic);
-                    let _ = tx.send(Event::Log(c.computer.clone(), "Ping".into(), result));
-                    let domain = if reply.online {
+                    let _ = tx.send(Event::ProbeLog(
+                        generation,
+                        c.computer.clone(),
+                        "Ping",
+                        result,
+                    ));
+                    if !reply.online {
                         let _ = tx.send(Event::Probe(
                             generation,
                             *client_index,
-                            "Доступен".into(),
-                            "Проверка…".into(),
+                            "Не отвечает".into(),
+                            "Недоступно".into(),
                         ));
-                        adapter.domain(&c.computer, limit)
-                    } else {
-                        String::new()
-                    };
-                    if domain.starts_with("Ошибка домена:") || domain.starts_with("Домен:")
-                    {
-                        let _ = tx.send(Event::Log(
-                            c.computer.clone(),
-                            "Domain".into(),
-                            domain.clone(),
-                        ));
+                        continue;
                     }
-                    let label = if reply.online {
-                        "Доступен"
-                    } else {
-                        "Не отвечает"
-                    };
-                    let domain = if reply.online {
-                        if domain.starts_with("Ошибка домена:") {
-                            "Ошибка запроса".into()
-                        } else if domain.starts_with("Домен:") {
-                            "Нет ответа".into()
-                        } else if domain == "Рабочая группа: " {
-                            "Рабочая группа".into()
-                        } else {
-                            domain
-                        }
-                    } else {
-                        "Недоступно".into()
-                    };
                     let _ = tx.send(Event::Probe(
                         generation,
                         *client_index,
-                        label.into(),
+                        "Доступен".into(),
+                        "Проверка…".into(),
+                    ));
+                    let outcome = if valid_target(&c.computer) {
+                        adapter.domain(&c.computer, limit)
+                    } else {
+                        DomainOutcome::Failed("Некорректное имя ПК".into())
+                    };
+                    let (domain, diagnostic) = match outcome {
+                        DomainOutcome::Joined(name) => (name, None),
+                        DomainOutcome::Workgroup(name) if name.is_empty() => {
+                            ("Рабочая группа".into(), None)
+                        }
+                        DomainOutcome::Workgroup(name) => (format!("Рабочая группа: {name}"), None),
+                        DomainOutcome::NotJoined => ("Не присоединён".into(), None),
+                        DomainOutcome::Unknown => ("Неизвестно".into(), None),
+                        DomainOutcome::Failed(error) => (
+                            "Ошибка запроса".into(),
+                            Some(format!("Ошибка домена: {error}")),
+                        ),
+                        DomainOutcome::Busy => (
+                            "Нет ответа".into(),
+                            Some("Домен: предыдущие запросы ещё выполняются".into()),
+                        ),
+                        DomainOutcome::TimedOut => (
+                            "Нет ответа".into(),
+                            Some("Домен: нет ответа (5 сек.)".into()),
+                        ),
+                    };
+                    if let Some(diagnostic) = diagnostic {
+                        let _ = tx.send(Event::ProbeLog(
+                            generation,
+                            c.computer.clone(),
+                            "Domain",
+                            diagnostic,
+                        ));
+                    }
+                    let _ = tx.send(Event::Probe(
+                        generation,
+                        *client_index,
+                        "Доступен".into(),
                         domain,
                     ));
                 }
             });
         }
     });
-    let _ = tx.send(Event::ProbeDone(generation));
 }
 #[cfg(test)]
 mod tests {
@@ -499,6 +561,18 @@ mod tests {
     #[test]
     fn ps_escaping() {
         assert_eq!(ps_literal("DOMAIN\\O'Neil"), "'DOMAIN\\O''Neil'");
+    }
+
+    #[test]
+    fn process_capture_drains_large_stdout_and_stderr_and_reports_exit_code() {
+        let result = powershell(
+            "[Console]::Out.Write('O' * 131072); [Console]::Error.Write('E' * 131072); exit 7",
+            15,
+        )
+        .unwrap_err();
+        assert!(result.contains('7'), "{:.120}", result);
+        assert!(result.contains(&"O".repeat(131072)));
+        assert!(result.contains(&"E".repeat(131072)));
     }
 }
 
@@ -571,6 +645,8 @@ mod file_tests {
         assert!(serde_json::from_slice::<Settings>(&fs::read(&p).unwrap()).is_ok());
         fs::write(&p, b"{broken").unwrap();
         assert!(load_settings_at(&p).is_err());
+        assert!(save_settings_at(&s, &p).is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"{broken");
         assert!(save_settings_at(&s, &dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -612,8 +688,8 @@ mod operation_tests {
                 PingReply::success(12)
             }
         }
-        fn domain(&self, _: &str, _: usize) -> String {
-            "Рабочая группа: TEST".into()
+        fn domain(&self, _: &str, _: usize) -> DomainOutcome {
+            DomainOutcome::Workgroup("TEST".into())
         }
     }
     #[test]
@@ -648,14 +724,13 @@ mod operation_tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e,Event::Log(_,a,r) if a=="Ping" && r=="12 ms"))
+                .any(|e| matches!(e,Event::ProbeLog(42,_, "Ping",r) if r=="12 ms"))
         );
         assert!(
             events
                 .iter()
                 .any(|e| matches!(e,Event::Probe(42,12,s,d) if s=="Не отвечает"&&d=="Недоступно"))
         );
-        assert!(matches!(events.last(), Some(Event::ProbeDone(42))));
         let (tx, rx) = std::sync::mpsc::channel();
         drop(rx);
         probe_with(
@@ -855,9 +930,9 @@ mod probe_phase_tests {
         fn ping(&self, _: &str, _: u32) -> PingReply {
             PingReply::success(7)
         }
-        fn domain(&self, _: &str, _: usize) -> String {
+        fn domain(&self, _: &str, _: usize) -> DomainOutcome {
             let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(5));
-            "WORKGROUP".into()
+            DomainOutcome::Joined("WORKGROUP".into())
         }
     }
     #[test]
@@ -885,7 +960,7 @@ mod probe_phase_tests {
             let mut online = false;
             while let Ok(event) = rx.recv_timeout(Duration::from_secs(2)) {
                 match event {
-                    Event::Log(_, a, r) if a == "Ping" && r == "7 ms" => rtt = true,
+                    Event::ProbeLog(9, _, "Ping", r) if r == "7 ms" => rtt = true,
                     Event::Probe(9, 0, s, d) if s == "Доступен" && d == "Проверка…" =>
                     {
                         online = true;
